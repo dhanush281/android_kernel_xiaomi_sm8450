@@ -6,6 +6,7 @@
 
 #include <linux/atomic.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/fs.h>
@@ -14,6 +15,8 @@
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
@@ -26,11 +29,15 @@
 #include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <linux/qpnp/qpnp-pbs.h>
 #include <linux/power_supply.h>
 #if IS_ENABLED(CONFIG_MMHARDWARE_DETECTION)
 #include <linux/mmhardware_sysfs.h>
 #endif
+
+#include "qcom_hv_haptics_richtap.h"
 
 #include <linux/soc/qcom/battery_charger.h>
 
@@ -638,6 +645,16 @@ struct haptics_chip {
 	bool				hpwr_vreg_enabled;
 	bool                            is_hv_haptics;
 	bool				hboost_enabled;
+
+	/* AAC RichTap support */
+	struct miscdevice richtap_misc;
+	struct mutex richtap_lock;
+	struct workqueue_struct *richtap_wq;
+	struct work_struct richtap_stop_work;
+	struct hrtimer richtap_timer;
+	atomic_t richtap_mode;
+	u32 richtap_gain;
+	u32 richtap_f0;
 };
 
 struct haptics_reg_info {
@@ -2457,8 +2474,13 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 
 	play->pattern_src = FIFO;
 	rc = haptics_set_fifo(chip, play->effect->fifo);
-	if (rc < 0)
+	if (rc < 0) {
+		if (atomic_read(&play->fifo_status.is_busy)) {
+			haptics_stop_fifo_play(chip);
+			goto unlock;
+		}
 		goto cleanup;
+	}
 
 	mutex_unlock(&chip->play.lock);
 	return 0;
@@ -5561,6 +5583,269 @@ static int haptics_boost_notifier(struct notifier_block *nb, unsigned long event
 	return 0;
 }
 
+static void richtap_stop_internal(struct haptics_chip *chip)
+{
+	hrtimer_cancel(&chip->richtap_timer);
+
+	mutex_lock(&chip->play.lock);
+	if (atomic_read(&chip->play.fifo_status.is_busy) == 1) {
+		atomic_set(&chip->play.fifo_status.cancelled, 1);
+		haptics_stop_fifo_play(chip);
+	} else {
+		haptics_enable_play(chip, false);
+	}
+	atomic_set(&chip->richtap_mode, 0);
+	mutex_unlock(&chip->play.lock);
+}
+
+static void richtap_stop_work_fn(struct work_struct *work)
+{
+	struct haptics_chip *chip = container_of(work,
+			struct haptics_chip, richtap_stop_work);
+
+	richtap_stop_internal(chip);
+}
+
+static enum hrtimer_restart richtap_timer_fn(struct hrtimer *timer)
+{
+	struct haptics_chip *chip = container_of(timer,
+			struct haptics_chip, richtap_timer);
+
+	if (chip->richtap_wq)
+		queue_work(chip->richtap_wq, &chip->richtap_stop_work);
+
+	return HRTIMER_NORESTART;
+}
+
+static int richtap_play_fifo(struct haptics_chip *chip, const u8 *data, u32 len)
+{
+	struct haptics_play_info *play = &chip->play;
+	struct fifo_cfg *fifo;
+	u32 vmax_mv;
+	int period_per_s, rc;
+
+	if (!chip->custom_effect || !chip->custom_effect->fifo || !data || !len)
+		return -EINVAL;
+
+	period_per_s = haptics_convert_sample_period(chip, 24000);
+	if (period_per_s < 0)
+		return period_per_s;
+
+	mutex_lock(&chip->play.lock);
+	if (chip->play.in_calibration) {
+		rc = -EBUSY;
+		goto unlock;
+	}
+
+	if (atomic_read(&chip->play.fifo_status.is_busy) == 1) {
+		atomic_set(&chip->play.fifo_status.cancelled, 1);
+		rc = haptics_stop_fifo_play(chip);
+		if (rc < 0)
+			goto unlock;
+	}
+
+	fifo = chip->custom_effect->fifo;
+	kvfree(fifo->samples);
+	fifo->samples = kvzalloc(len, GFP_KERNEL);
+	if (!fifo->samples) {
+		rc = -ENOMEM;
+		goto unlock;
+	}
+
+	memcpy(fifo->samples, data, len);
+	fifo->period_per_s = period_per_s;
+	fifo->num_s = len;
+	fifo->play_length_us = get_fifo_play_length_us(fifo,
+			chip->custom_effect->t_lra_us);
+
+	play->effect = chip->custom_effect;
+	play->brake = NULL;
+	vmax_mv = (chip->custom_effect->vmax_mv * chip->richtap_gain) / 0x80;
+	play->vmax_mv = clamp_t(u32, vmax_mv, 0, chip->max_vmax_mv);
+	rc = haptics_set_vmax_mv(chip, play->vmax_mv);
+	if (rc < 0)
+		goto cleanup;
+
+	if (chip->wa_flags & TOGGLE_EN_TO_FLUSH_FIFO) {
+		rc = haptics_toggle_module_enable(chip);
+		if (rc < 0)
+			goto cleanup;
+	}
+
+	rc = haptics_enable_autores(chip, !play->effect->auto_res_disable);
+	if (rc < 0)
+		goto cleanup;
+
+	play->pattern_src = FIFO;
+	rc = haptics_set_fifo(chip, play->effect->fifo);
+	if (rc < 0)
+		goto cleanup;
+
+	rc = haptics_enable_play(chip, true);
+	if (rc < 0)
+		haptics_stop_fifo_play(chip);
+
+	mutex_unlock(&chip->play.lock);
+	return rc;
+
+cleanup:
+	kvfree(fifo->samples);
+	fifo->samples = NULL;
+unlock:
+	mutex_unlock(&chip->play.lock);
+	return rc;
+}
+
+static void richtap_cancel_pending(struct haptics_chip *chip)
+{
+	hrtimer_cancel(&chip->richtap_timer);
+	cancel_work_sync(&chip->richtap_stop_work);
+}
+
+static int richtap_open(struct inode *inode, struct file *filp)
+{
+	struct miscdevice *misc = filp->private_data;
+	struct haptics_chip *chip = container_of(misc,
+			struct haptics_chip, richtap_misc);
+
+	filp->private_data = chip;
+	return 0;
+}
+
+static int richtap_release(struct inode *inode, struct file *filp)
+{
+	struct haptics_chip *chip = filp->private_data;
+
+	mutex_lock(&chip->richtap_lock);
+	richtap_cancel_pending(chip);
+	richtap_stop_internal(chip);
+	mutex_unlock(&chip->richtap_lock);
+	return 0;
+}
+
+static ssize_t richtap_write(struct file *filp, const char __user *buf,
+			     size_t len, loff_t *ppos)
+{
+	struct haptics_chip *chip = filp->private_data;
+	u8 *kbuf;
+	int rc;
+
+	if (!len || len > 256 * 1024)
+		return -EINVAL;
+	kbuf = kvzalloc(len, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+	if (copy_from_user(kbuf, buf, len)) {
+		kvfree(kbuf);
+		return -EFAULT;
+	}
+	mutex_lock(&chip->richtap_lock);
+	richtap_cancel_pending(chip);
+	richtap_stop_internal(chip);
+	rc = richtap_play_fifo(chip, kbuf, (u32)len);
+	if (!rc)
+		atomic_set(&chip->richtap_mode, RICHTAP_RTP_MODE);
+	mutex_unlock(&chip->richtap_lock);
+	kvfree(kbuf);
+	if (rc < 0)
+		return rc;
+	return len;
+}
+
+static long richtap_ioctl_locked(struct file *filp, unsigned int cmd,
+				   unsigned long arg)
+{
+	struct haptics_chip *chip = filp->private_data;
+	u32 tmp_val;
+	int f0_hz, rc = 0;
+
+	switch (cmd) {
+	case RICHTAP_GET_HWINFO:
+		tmp_val = (u32)chip->hw_type;
+		if (copy_to_user((void __user *)arg, &tmp_val, sizeof(tmp_val)))
+			return -EFAULT;
+		break;
+	case RICHTAP_GET_F0:
+		f0_hz = chip->config.t_lra_us ?
+			(1000000 / chip->config.t_lra_us) : 170;
+		if (copy_to_user((void __user *)arg, &f0_hz, sizeof(f0_hz)))
+			return -EFAULT;
+		break;
+	case RICHTAP_SET_FREQ:
+		if (arg >= 100 && arg <= 300)
+			chip->richtap_f0 = (u32)arg;
+		break;
+	case RICHTAP_SETTING_GAIN:
+		chip->richtap_gain = clamp_t(u32, (u32)arg, 0, 0x80);
+		mutex_lock(&chip->play.lock);
+		tmp_val = ((chip->play.pattern_src == DIRECT_PLAY ? chip->config.vmax_mv :
+			chip->custom_effect->vmax_mv) * chip->richtap_gain) / 0x80;
+		tmp_val = clamp_t(u32, tmp_val, 0, chip->max_vmax_mv);
+		rc = haptics_set_vmax_mv(chip, tmp_val);
+		mutex_unlock(&chip->play.lock);
+		break;
+	case RICHTAP_TIMEOUT_MODE:
+		if (!arg || arg > U32_MAX / 1000)
+			return -EINVAL;
+		richtap_cancel_pending(chip);
+		richtap_stop_internal(chip);
+		atomic_set(&chip->richtap_mode, RICHTAP_TIMEOUT_MODE);
+		rc = haptics_load_constant_effect(chip,
+				get_direct_play_max_amplitude(chip),
+				(u32)arg * 1000);
+		if (rc < 0)
+			return rc;
+		mutex_lock(&chip->play.lock);
+		tmp_val = (chip->config.vmax_mv * chip->richtap_gain) / 0x80;
+		tmp_val = clamp_t(u32, tmp_val, 0, chip->max_vmax_mv);
+		haptics_set_vmax_mv(chip, tmp_val);
+		rc = haptics_enable_play(chip, true);
+		mutex_unlock(&chip->play.lock);
+		if (rc == 0)
+			hrtimer_start(&chip->richtap_timer,
+				      ms_to_ktime((u64)arg), HRTIMER_MODE_REL);
+		break;
+	case RICHTAP_STREAM_MODE:
+		return -EOPNOTSUPP;
+	case RICHTAP_STOP_MODE:
+	case RICHTAP_OFF_MODE:
+		richtap_cancel_pending(chip);
+		richtap_stop_internal(chip);
+		break;
+	case RICHTAP_RTP_MODE:
+	case RICHTAP_RAM_MODE:
+	case RICHTAP_UPDATE_RAM:
+	case RICHTAP_DEBUG_INFO:
+		break;
+	default:
+		dev_dbg(chip->dev, "Unsupported RichTap ioctl: %#x\n", cmd);
+		return -EINVAL;
+	}
+
+	return rc;
+}
+
+static long richtap_unlocked_ioctl(struct file *filp, unsigned int cmd,
+				   unsigned long arg)
+{
+	struct haptics_chip *chip = filp->private_data;
+	long rc;
+
+	mutex_lock(&chip->richtap_lock);
+	rc = richtap_ioctl_locked(filp, cmd, arg);
+	mutex_unlock(&chip->richtap_lock);
+	return rc;
+}
+
+static const struct file_operations richtap_fops = {
+	.owner = THIS_MODULE,
+	.open = richtap_open,
+	.release = richtap_release,
+	.write = richtap_write,
+	.unlocked_ioctl = richtap_unlocked_ioctl,
+	.compat_ioctl = richtap_unlocked_ioctl,
+};
+
 static int haptics_probe(struct platform_device *pdev)
 {
 	struct haptics_chip *chip;
@@ -5699,6 +5984,29 @@ static int haptics_probe(struct platform_device *pdev)
 	if (rc < 0)
 		dev_err(chip->dev, "Creating debugfs failed, rc=%d\n", rc);
 #endif
+
+	chip->richtap_gain = 0x80;
+	chip->richtap_f0 = chip->config.t_lra_us ?
+		(1000000 / chip->config.t_lra_us) : 170;
+	atomic_set(&chip->richtap_mode, 0);
+	hrtimer_init(&chip->richtap_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	chip->richtap_timer.function = richtap_timer_fn;
+	mutex_init(&chip->richtap_lock);
+	INIT_WORK(&chip->richtap_stop_work, richtap_stop_work_fn);
+	chip->richtap_wq = alloc_ordered_workqueue("richtap_wq", 0);
+	if (chip->richtap_wq) {
+		chip->richtap_misc.minor = MISC_DYNAMIC_MINOR;
+		chip->richtap_misc.name = RICHTAP_DEVICE_NAME;
+		chip->richtap_misc.fops = &richtap_fops;
+		chip->richtap_misc.parent = chip->dev;
+		rc = misc_register(&chip->richtap_misc);
+		if (rc < 0) {
+			dev_err(chip->dev, "Register RichTap misc failed, rc=%d\n", rc);
+			destroy_workqueue(chip->richtap_wq);
+			chip->richtap_wq = NULL;
+		}
+	}
+
 	return 0;
 destroy_ff:
 	input_ff_destroy(chip->input_dev);
@@ -5708,6 +6016,13 @@ destroy_ff:
 static int haptics_remove(struct platform_device *pdev)
 {
 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
+
+	if (chip->richtap_wq) {
+		misc_deregister(&chip->richtap_misc);
+		hrtimer_cancel(&chip->richtap_timer);
+		cancel_work_sync(&chip->richtap_stop_work);
+		destroy_workqueue(chip->richtap_wq);
+	}
 
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
