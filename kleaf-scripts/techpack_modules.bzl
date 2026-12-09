@@ -51,6 +51,7 @@ _WAIPIO_TECHPACKS = [
     "qcom/opensource/wlan/platform:wlan_firmware_service",
     "qcom/opensource/wlan/qcacld-3.0:qca_cld_qca6490",
     "nxp/opensource/driver:nxp-nci",
+    "qcom/opensource/touch-drivers:touch_modules",
 ]
 
 def get_techpack_targets(target, msm_target):
