@@ -696,6 +696,48 @@ static void battery_chg_update_uusb_type(struct battery_chg_dev *bcdev,
 
 static struct power_supply_desc usb_psy_desc;
 
+#ifndef CONFIG_MI_CHARGER_M81
+/* Navigation mode stops battery charging while keeping the USB input active. */
+static int set_navigation_mode(struct battery_chg_dev *bcdev, bool pause)
+{
+	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return -ENOTCONN;
+	return write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				 XM_PROP_SMART_CHG, pause ? 0x3 : 0x2);
+}
+
+/* Caller holds bypass_lock. Restore the latest charge-control request. */
+static int release_manual_bypass(struct battery_chg_dev *bcdev)
+{
+	int rc = set_navigation_mode(bcdev, bcdev->policy_paused);
+
+	bcdev->bypass_release_pending = !!rc;
+	if (!rc)
+		WRITE_ONCE(bcdev->manual_bypass, false);
+	return rc;
+}
+
+static void refresh_manual_bypass(struct battery_chg_dev *bcdev, bool reconnect)
+{
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+	int rc = 0;
+
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->bypass_release_pending) {
+		rc = release_manual_bypass(bcdev);
+	} else if (bcdev->manual_bypass) {
+		rc = read_property_id(bcdev, usb, USB_ONLINE);
+		if (!rc && !usb->prop[USB_ONLINE])
+			rc = release_manual_bypass(bcdev);
+		else if (!rc && reconnect)
+			rc = set_navigation_mode(bcdev, true);
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc)
+		dev_warn_ratelimited(bcdev->dev, "Failed to refresh manual bypass: %d\n", rc);
+}
+#endif
+
 static void battery_chg_update_usb_type_work(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work,
@@ -703,6 +745,9 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
 	int rc;
 
+#ifndef CONFIG_MI_CHARGER_M81
+	refresh_manual_bypass(bcdev, false);
+#endif
 	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
 	if (rc < 0) {
 		pr_err("Failed to read USB_ADAP_TYPE rc=%d\n", rc);
@@ -1726,6 +1771,9 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 */
 	msleep(200);
 
+#ifndef CONFIG_MI_CHARGER_M81
+	refresh_manual_bypass(bcdev, true);
+#endif
 	if (bcdev->last_fcc_ua) {
 		rc = __battery_psy_set_charge_current(bcdev,
 				bcdev->last_fcc_ua);
@@ -2336,6 +2384,19 @@ static ssize_t charging_enabled_store(const struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->manual_bypass) {
+		bcdev->policy_paused = !val;
+		rc = 0;
+	} else {
+		rc = set_navigation_mode(bcdev, !val);
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc < 0)
+		return rc;
+#else
 	if (val) {
 		/*
 		 * Enable charging, i.e. set the restricted current back to
@@ -2358,6 +2419,7 @@ static ssize_t charging_enabled_store(const struct class *c,
 		bcdev->restrict_fcc_ua = 0;
 		bcdev->restrict_chg_en = 1;
 	}
+#endif
 
 	return count;
 }
@@ -2367,11 +2429,86 @@ static ssize_t charging_enabled_show(const struct class *c,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	bool val = !bcdev->restrict_chg_en && bcdev->restrict_fcc_ua;
+	bool val;
+
+#ifndef CONFIG_MI_CHARGER_M81
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
+	int rc;
+
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->manual_bypass) {
+		val = !bcdev->policy_paused;
+		rc = 0;
+	} else {
+		rc = read_property_id(bcdev, pst, XM_PROP_SMART_CHG);
+		val = !(pst->prop[XM_PROP_SMART_CHG] & BIT(1));
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc < 0)
+		return rc;
+#else
+	val = !bcdev->restrict_chg_en && bcdev->restrict_fcc_ua;
+#endif
 
 	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
 }
 static CLASS_ATTR_RW(charging_enabled);
+
+#ifndef CONFIG_MI_CHARGER_M81
+static ssize_t manual_bypass_show(const struct class *c, const struct class_attribute *attr,
+				  char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(bcdev->manual_bypass));
+}
+
+static ssize_t manual_bypass_store(const struct class *c, const struct class_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+	struct psy_state *xm = &bcdev->psy_list[PSY_TYPE_XM];
+	bool enable;
+	int rc = 0;
+
+	if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	mutex_lock(&bcdev->bypass_lock);
+	if (enable == bcdev->manual_bypass)
+		goto out;
+	if (!enable) {
+		rc = release_manual_bypass(bcdev);
+		goto out;
+	}
+
+	rc = read_property_id(bcdev, usb, USB_ONLINE);
+	if (rc)
+		goto out;
+	if (!usb->prop[USB_ONLINE]) {
+		rc = -ENODEV;
+		goto out;
+	}
+	rc = read_property_id(bcdev, xm, XM_PROP_SMART_CHG);
+	if (rc)
+		goto out;
+	bcdev->policy_paused = !!(xm->prop[XM_PROP_SMART_CHG] & BIT(1));
+	rc = set_navigation_mode(bcdev, true);
+	if (!rc)
+		WRITE_ONCE(bcdev->manual_bypass, true);
+out:
+	mutex_unlock(&bcdev->bypass_lock);
+	if (rc)
+		return rc;
+	if (bcdev->psy_list[PSY_TYPE_BATTERY].psy)
+		power_supply_changed(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
+	return count;
+}
+static CLASS_ATTR_RW(manual_bypass);
+#endif
 
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
@@ -2391,6 +2528,9 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_restrict_cur.attr,
 	&class_attr_usb_real_type.attr,
 	&class_attr_usb_typec_compliant.attr,
+#ifndef CONFIG_MI_CHARGER_M81
+	&class_attr_manual_bypass.attr,
+#endif
 	&class_attr_charging_enabled.attr,
 	NULL,
 };
@@ -2947,6 +3087,9 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->psy_list[PSY_TYPE_XM].version =
 		devm_kzalloc(&pdev->dev, MAX_STR_LEN, GFP_KERNEL);
 
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_init(&bcdev->bypass_lock);
+#endif
 	mutex_init(&bcdev->rw_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);

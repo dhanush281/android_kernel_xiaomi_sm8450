@@ -572,6 +572,12 @@ struct battery_chg_dev {
 	struct pmic_glink_client	*client;
 	struct typec_role_class		*typec_class;
 	struct mutex			rw_lock;
+#ifndef CONFIG_MI_CHARGER_M81
+	struct mutex			bypass_lock;
+	bool				manual_bypass;
+	bool				policy_paused;
+	bool				bypass_release_pending;
+#endif
 	struct rw_semaphore		state_sem;
 	struct completion		ack;
 	struct completion		fw_buf_ack;
