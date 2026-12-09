@@ -184,6 +184,15 @@ config INPUT_QCOM_HV_HAPTICS
 	  for playing different vibration effects. To compile this driver as a module,
 	  choose M here: the module will be called qcom-hv-haptics.
 
+config RICHTAP_FOR_PMIC_ENABLE
+	bool "Experimental RichTap PM8350B RTP interface"
+	depends on INPUT_QCOM_HV_HAPTICS
+	default n
+	help
+	  Expose a restricted RichTap-compatible command interface for PM8350B.
+	  This implements bounded RTP playback and queries, not mmap streaming.
+	  Keep disabled on production configurations until validated.
+
 config INPUT_SPARCSPKR
 	tristate "SPARC Speaker support"
 	depends on PCI && SPARC64

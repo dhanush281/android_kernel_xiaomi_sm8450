@@ -15,6 +15,10 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+#include <linux/miscdevice.h>
+#include <linux/ioctl.h>
+#endif
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -592,6 +596,10 @@ struct custom_fifo_data {
 };
 
 struct haptics_chip {
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+	bool richtap_claimed;
+	u32 richtap_gain;
+#endif
 	struct device			*dev;
 	struct regmap			*regmap;
 	struct input_dev		*input_dev;
@@ -5561,6 +5569,10 @@ static int haptics_boost_notifier(struct notifier_block *nb, unsigned long event
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+#include "qcom-hv-richtap.c.inc"
+#endif
+
 static int haptics_probe(struct platform_device *pdev)
 {
 	struct haptics_chip *chip;
@@ -5631,6 +5643,9 @@ static int haptics_probe(struct platform_device *pdev)
 	atomic_set(&chip->play.fifo_status.written_done, 0);
 	atomic_set(&chip->play.fifo_status.cancelled, 0);
 	input_dev->name = "qcom-hv-haptics";
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+	input_dev->open = richtap_ff_open;
+#endif
 	input_set_drvdata(input_dev, chip);
 	chip->input_dev = input_dev;
 
@@ -5694,6 +5709,9 @@ static int haptics_probe(struct platform_device *pdev)
 
 	chip->hboost_nb.notifier_call = haptics_boost_notifier;
 	register_hboost_event_notifier(&chip->hboost_nb);
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+	richtap_register(chip);
+#endif
 #ifdef CONFIG_DEBUG_FS
 	rc = haptics_create_debugfs(chip);
 	if (rc < 0)
@@ -5708,6 +5726,10 @@ destroy_ff:
 static int haptics_remove(struct platform_device *pdev)
 {
 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
+
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+	richtap_unregister(chip);
+#endif
 
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
