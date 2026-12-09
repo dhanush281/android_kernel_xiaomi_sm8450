@@ -190,7 +190,8 @@ config RICHTAP_FOR_PMIC_ENABLE
 	default n
 	help
 	  Expose a restricted RichTap-compatible command interface for PM8350B.
-	  This implements bounded RTP playback and queries, not mmap streaming.
+	  Provides bounded RTP playback, queries and experimental buffered mmap
+	  streaming with a reduced test gain ceiling.
 	  Keep disabled on production configurations until validated.
 
 config INPUT_SPARCSPKR

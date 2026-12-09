@@ -18,6 +18,10 @@
 #if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
 #include <linux/miscdevice.h>
 #include <linux/ioctl.h>
+#include <linux/mm.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
 #endif
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
@@ -5788,6 +5792,9 @@ static int haptics_suspend_config(struct device *dev)
 	struct haptics_play_info *play = &chip->play;
 	int rc;
 
+#if IS_ENABLED(CONFIG_RICHTAP_FOR_PMIC_ENABLE)
+	richtap_quiesce(chip);
+#endif
 	mutex_lock(&play->lock);
 	if ((play->pattern_src == FIFO) &&
 			atomic_read(&play->fifo_status.is_busy)) {
