@@ -53,7 +53,7 @@ _WAIPIO_TECHPACKS = [
     "nxp/opensource/driver:nxp-nci",
 ]
 
-def define_techpack_modules(target, msm_target, variant):
+def get_techpack_targets(target, msm_target):
     if msm_target == "waipio":
         techpack_targets = []
         for entry in _WAIPIO_TECHPACKS:
@@ -61,7 +61,13 @@ def define_techpack_modules(target, msm_target, variant):
             techpack_targets.append("//{}/{}:{}_{}".format(SOC_MODULES_REPO_PATH, path, target, suffix))
     else:
         techpack_targets = _all_techpack_targets(target)
-    return _define_dist(target, techpack_targets)
+    return techpack_targets
+
+def define_techpack_modules(target, msm_target, variant):
+    return _define_dist(
+        target,
+        get_techpack_targets(target, msm_target),
+    )
 
 def _all_techpack_targets(target):
     return [

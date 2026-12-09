@@ -1,4 +1,5 @@
 load("@bazel_skylib//lib:paths.bzl", "paths")
+load(":kleaf-scripts/techpack_modules.bzl", "get_techpack_targets")
 load(
     "//build/kernel/kleaf:kernel.bzl",
     "ddk_config",
@@ -150,7 +151,11 @@ def _generate_ddk_target(
         )
     kernel_module_group(
         name = "{}_all_modules".format(target_variant),
-        srcs = module_names.values(),
+        srcs = module_names.values() + (
+            get_techpack_targets(target_variant, "waipio")
+            if target_variant == "waipio_perf"
+            else []
+        ),
         visibility = ["//visibility:public"],
     )
 

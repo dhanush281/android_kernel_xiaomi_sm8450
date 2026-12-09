@@ -18,7 +18,7 @@ load(":kleaf-scripts/consolidate.bzl", "define_consolidated_kernel")
 load(":kleaf-scripts/dtbs.bzl", "define_qcom_dtbs")
 load(":kleaf-scripts/modules_unprotected.bzl", "get_unprotected_vendor_modules_list")
 load(":kleaf-scripts/msm_dtc.bzl", "define_dtc_dist")
-load(":kleaf-scripts/techpack_modules.bzl", "define_techpack_modules")
+load(":kleaf-scripts/techpack_modules.bzl", "define_techpack_modules", "get_techpack_targets")
 load(":kleaf-scripts/techpack_uapi_headers.bzl", "define_techpack_uapi_headers")
 load(":qcom_libraries.bzl", "library_registry")
 load(":qcom_modules.bzl", "registry")
@@ -95,15 +95,28 @@ def define_single_android_build(
         library_names = library_names,
     )
 
+    techpack_install_targets = (
+        get_techpack_targets(stem, "waipio")
+        if stem == "waipio_perf"
+        else []
+    )
+
     hermetic_genrule(
         name = "{}_vendor_dlkm_modules_list_generated".format(stem),
-        srcs = [],
+        srcs = techpack_install_targets,
         outs = ["modules.list.vendor_dlkm.{}".format(stem)],
         cmd = """
           touch "$@"
           for module in {mod_list}; do
             basename "$$module".ko >> "$@"
           done
+          for module in $(SRCS); do
+            case "$$module" in
+              *.ko) basename "$$module" >> "$@" ;;
+            esac
+          done
+          awk '!seen[$$0]++' "$@" > "$@.tmp"
+          mv "$@.tmp" "$@"
         """.format(mod_list = " ".join(modules)),
     )
 
@@ -404,7 +417,12 @@ def define_single_android_build(
         if board_bc_extras:
             dist_data.append("{}_extra_bootconfig".format(stem))
 
-    dist_data.extend(define_techpack_modules(stem, name, variant))
+    techpack_dist_targets = define_techpack_modules(stem, name, variant)
+
+    # Waipio perf techpacks are already included in modules_install.
+    # Avoid exporting the same .ko files twice.
+    if stem != "waipio_perf":
+        dist_data.extend(techpack_dist_targets)
 
     pkg_files(
         name = "{}_dist_files".format(stem),
