@@ -36,7 +36,7 @@ struct rt_slot {
 	u64 reserved_kernel_next;
 	u64 reserved_user_next;
 	u8 data[RT_SLOT_BYTES];
-} __packed;
+};
 
 struct rt_file {
 	struct rt_slot *ring;
@@ -113,12 +113,15 @@ static int richtap_open(struct inode *inode, struct file *file)
 	}
 	mutex_lock(&chip->input_dev->mutex);
 	if (chip->input_dev->users) {
+		dev_warn(chip->dev, "RichTap open blocked by %u input users\n",
+			 chip->input_dev->users);
 		rc = -EBUSY;
 	} else {
 		WRITE_ONCE(chip->richtap_claimed, true);
 		chip->richtap_gain = RT_TEST_GAIN_CAP;
 		file->private_data = ctx;
 		rt_owner = file;
+		dev_info(chip->dev, "RichTap test transport claimed\n");
 	}
 	mutex_unlock(&chip->input_dev->mutex);
 out:
@@ -488,6 +491,8 @@ static void richtap_register(struct haptics_chip *chip)
 		rt_chip = NULL;
 		mutex_unlock(&rt_lock);
 		dev_warn(chip->dev, "RichTap test node registration failed: %d\n", rc);
+	} else {
+		dev_info(chip->dev, "RichTap test node registered\n");
 	}
 }
 
