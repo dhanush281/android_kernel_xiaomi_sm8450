@@ -79,6 +79,29 @@ cc_binary(
     copts = [],
 )
 
+# CIFS DDK lists the generated ASN.1 decoder as explicit source inputs.
+# Build the matching ACK host compiler and generate both outputs in this package.
+cc_binary(
+    name = "cifs_asn1_compiler",
+    srcs = [
+        "//common:scripts/asn1_compiler.c",
+        "//common:include/linux/asn1.h",
+        "//common:include/linux/asn1_ber_bytecode.h",
+    ],
+    copts = ["-Icommon/include"],
+)
+
+genrule(
+    name = "cifs_spnego_asn1",
+    srcs = ["//common:fs/smb/client/cifs_spnego_negtokeninit.asn1"],
+    outs = [
+        "fs/smb/client/cifs_spnego_negtokeninit.asn1.c",
+        "fs/smb/client/cifs_spnego_negtokeninit.asn1.h",
+    ],
+    tools = [":cifs_asn1_compiler"],
+    cmd = "$(location :cifs_asn1_compiler) $(SRCS) $(location :fs/smb/client/cifs_spnego_negtokeninit.asn1.c) $(location :fs/smb/client/cifs_spnego_negtokeninit.asn1.h)",
+)
+
 genrule(
     name = "gen-headers_install.sh",
     srcs = ["scripts/headers_install.sh"],
