@@ -588,6 +588,10 @@ struct battery_chg_dev {
 	u32				*thermal_levels;
 	const char			*wls_fw_name;
 	int				curr_thermal_level;
+#ifndef CONFIG_MI_CHARGER_M81
+	struct mutex			charge_limit_lock;
+	int				user_charge_level;
+#endif
 	int				curr_wlsthermal_level;
 	int				num_thermal_levels;
 	int				shutdown_volt_mv;

@@ -1301,6 +1301,58 @@ static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	return rc;
 }
 
+#ifndef CONFIG_MI_CHARGER_M81
+/* Xiaomi firmware takes a level, not microamps. Keep the thermal client's
+ * vote separate so releasing a user cap cannot clear a thermal restriction.
+ * Caller holds charge_limit_lock.
+ */
+static int apply_charge_votes(struct battery_chg_dev *bcdev, int thermal, int user)
+{
+	int level = max(thermal, user);
+
+	if (level < 0 || level >= bcdev->num_thermal_levels)
+		return -EINVAL;
+	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return -ENOTCONN;
+
+	return write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
+				 BATT_CHG_CTRL_LIM, level);
+}
+
+static ssize_t charge_thermal_limit_show(struct class *c,
+					struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						    battery_class);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(bcdev->user_charge_level));
+}
+
+static ssize_t charge_thermal_limit_store(struct class *c,
+					 struct class_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						    battery_class);
+	int level, rc = 0;
+
+	if (kstrtoint(buf, 10, &level) || (level != 0 && level != 8 && level != 11))
+		return -EINVAL;
+
+	mutex_lock(&bcdev->charge_limit_lock);
+	if (level || bcdev->user_charge_level) {
+		rc = apply_charge_votes(bcdev, bcdev->curr_thermal_level, level);
+		if (!rc)
+			WRITE_ONCE(bcdev->user_charge_level, level);
+	}
+	mutex_unlock(&bcdev->charge_limit_lock);
+	if (rc)
+		return rc;
+	return count;
+}
+static CLASS_ATTR_RW(charge_thermal_limit);
+#endif
+
 static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 					int val)
 {
@@ -1323,12 +1375,19 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	if (val < 0 || val >= bcdev->num_thermal_levels)
 		return -EINVAL;
 
+#ifndef CONFIG_MI_CHARGER_M81
+	mutex_lock(&bcdev->charge_limit_lock);
+	/* Retain the thermal request even if the ADSP is restarting. */
+	WRITE_ONCE(bcdev->curr_thermal_level, val);
+	rc = apply_charge_votes(bcdev, val, bcdev->user_charge_level);
+	mutex_unlock(&bcdev->charge_limit_lock);
+#else
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_LIM, val);
+	bcdev->curr_thermal_level = val;
+#endif
 	if (rc < 0)
 		pr_err("Failed to set ccl:%d, rc=%d\n", val, rc);
-
-	bcdev->curr_thermal_level = val;
 
 	pr_err("chg_type=%s tl:=%d  ffc:=%d, pd_verifed:=%d\n",get_usb_type_name(pst->prop[XM_PROP_REAL_TYPE]),
 			bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE], pst->prop[XM_PROP_PD_VERIFED]);
@@ -1453,7 +1512,7 @@ static int battery_psy_get_prop(struct power_supply *psy,
 #endif
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
-		pval->intval = bcdev->curr_thermal_level;
+		pval->intval = READ_ONCE(bcdev->curr_thermal_level);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
 		pval->intval = bcdev->num_thermal_levels;
@@ -1695,6 +1754,14 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 
 #ifndef CONFIG_MI_CHARGER_M81
 	refresh_manual_bypass(bcdev, true);
+	mutex_lock(&bcdev->charge_limit_lock);
+	if (bcdev->user_charge_level || bcdev->curr_thermal_level) {
+		rc = apply_charge_votes(bcdev, bcdev->curr_thermal_level,
+					bcdev->user_charge_level);
+		if (rc)
+			pr_err("Failed to restore charging levels: %d\n", rc);
+	}
+	mutex_unlock(&bcdev->charge_limit_lock);
 #endif
 	if (bcdev->last_fcc_ua) {
 		rc = __battery_psy_set_charge_current(bcdev,
@@ -2469,6 +2536,7 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_usb_typec_compliant.attr,
 #ifndef CONFIG_MI_CHARGER_M81
 	&class_attr_manual_bypass.attr,
+	&class_attr_charge_thermal_limit.attr,
 #endif
 	&class_attr_charging_enabled.attr,
 	NULL,
@@ -3025,6 +3093,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 #ifndef CONFIG_MI_CHARGER_M81
 	mutex_init(&bcdev->bypass_lock);
+	mutex_init(&bcdev->charge_limit_lock);
 #endif
 	mutex_init(&bcdev->rw_lock);
 	init_rwsem(&bcdev->state_sem);
